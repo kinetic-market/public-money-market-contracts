@@ -7,7 +7,7 @@ import "./Tokenomics/rewards/CTokenRewards.sol";
 interface Comptroller {
     function isComptroller() external view returns (bool);
     function getAllMarkets() external view returns (address[] memory);
-    function oracle() external view returns (PriceOracle);
+    function oracle() external view returns (PriceOracleV2);
     function markets(address) external view returns (bool, uint);
     function supplyRewardSpeeds(uint8, address) external view returns (uint);
     function borrowRewardSpeeds(uint8, address) external view returns (uint);
@@ -39,10 +39,7 @@ interface CToken {
     function totalReserves() external view returns (uint);
     function getCash() external view returns (uint);
     function borrowIndex() external view returns (uint);
-}
-
-interface PriceOracle {
-    function getUnderlyingPrice(CToken cToken) external view returns (uint);
+    function accrualBlockTimestamp() external view returns (uint);
 }
 
 interface PriceOracleV2 {
@@ -56,25 +53,6 @@ interface UnderlyingToken {
     function decimals() external view returns (uint);
     function balanceOf(address) external view returns (uint);
     function allowance(address, address) external view returns (uint);
-}
-
-interface PangolinLPToken {
-    function balanceOf(address) external view returns (uint);
-    function allowance(address, address) external view returns (uint);
-    function totalSupply() external view returns (uint);
-    function getReserves() external view returns (uint112, uint112, uint32);
-    function kLast() external view returns (uint);
-}
-
-interface PglStakingContract {
-    function pglTokenAddress() external view returns (address);
-    function totalSupplies() external view returns (uint);
-    function rewardSpeeds(uint) external view returns (uint);
-    function supplyAmount(address) external view returns (uint);
-
-    function rewardIndex(uint) external view returns (uint);
-    function supplierRewardIndex(address, uint) external view returns (uint);
-    function accruedReward(address, uint) external view returns (uint);
 }
 
 interface GenesisPoolStakingContract {
@@ -96,36 +74,22 @@ struct ProtocolTokens {
 
 contract Lens is ExponentialNoError {
     Comptroller immutable public comptroller;
-    PglStakingContract immutable public pglStakingContract;
     GenesisPoolStakingContract[] public genesisPoolStakingContracts;
     CTokenRewards[] public cTokenRewardsContracts;
     address immutable public esProtocolAddress;
     address immutable public protocolAddress;
-    address immutable public pangolinRouter;
-    PriceOracleV2 immutable public priceOracleV2;
 
     constructor(address comptrollerAddress,
-                address pglStakingContractAddress,
-                address pangolinRouterAddress,
                 GenesisPoolStakingContract[] memory genesisPoolStakingContracts_,
                 CTokenRewards[] memory cTokenRewardsContracts_,
-                ProtocolTokens memory protocolTokens,
-                PriceOracleV2 priceOracleV2_) {
+                ProtocolTokens memory protocolTokens) {
         comptroller = Comptroller(comptrollerAddress);
-        pglStakingContract = PglStakingContract(pglStakingContractAddress);
         genesisPoolStakingContracts = genesisPoolStakingContracts_;
         cTokenRewardsContracts = cTokenRewardsContracts_;
         esProtocolAddress = protocolTokens.esProtocolAddress;
         protocolAddress = protocolTokens.protocolAddress;
-        
-        require(priceOracleV2_.isPriceOracle(), 'Invalid priceOracle');
-        priceOracleV2 = priceOracleV2_;
 
         require(comptroller.isComptroller(), 'Invalid comptroller address');
-        require((pglStakingContractAddress == address(0) && pangolinRouterAddress == address(0)) 
-            || pglStakingContract.pglTokenAddress() != address(0), 'Invalid pglStakingContract');
-
-        pangolinRouter = pangolinRouterAddress;
     }
 
     struct MarketMetadata {
@@ -188,6 +152,9 @@ contract Lens is ExponentialNoError {
 
         /// @dev Indicates if borrowing is paused
         bool borrowPaused;
+
+        /// @dev Block number that interest was last accrued
+        uint accrualBlockTimestamp;
     }
 
     struct AccountSnapshot {
@@ -268,23 +235,6 @@ contract Lens is ExponentialNoError {
         uint unclaimedEsProtocolToken;
     }
 
-    struct AccountPglSnapshot {
-        /// @dev The PGL balance of the user's wallet (PGL token`s decimals)
-        uint balance;
-
-        /// @dev The amount of PGL tokens the user has deposited (PGL token`s decimals)
-        uint deposited;
-
-        /// @dev Unclaimed protocol token rewards (18 decimals)
-        uint unclaimedProtocolToken;
-
-        /// @dev The allowed maximum expenditure of the user's PGL tokens by the staking contract (PGL token`s decimals)
-        uint pglStakingContractAllowance;
-
-        /// @dev The allowed maximum expenditure of the user's protocol tokens (actual protocol tokens, not cTokens) by the pangolin router (18 decimals)
-        uint pangolinRouterProtocolTokenAllowance;
-    }
-
     struct AccountGenesisPoolSnapshot {
         /// @dev Address of the genesis pool
         GenesisPoolStakingContract poolAddress;
@@ -303,26 +253,6 @@ contract Lens is ExponentialNoError {
 
         /// @dev The allowed maximum expenditure of the user's GenesisPool tokens by the staking contract (GenesisPool token`s decimals)
         uint stakingContractAllowance;
-    }
-
-    struct MarketPglSnapshot {
-        /// @dev Total PGL token amount deposited into the staking contract (PGL token's decimals)
-        uint totalDepositedPglTokenAmount;
-
-        /// @dev total supply of PGL tokens (18 decimals)
-        uint pglTokenTotalSupply;
-
-        /// @dev amount of protocol tokens in the pool (18 decimals)
-        uint pglProtocolTokenReserves;
-
-        /// @dev amount of native tokens in the pool (18 decimals)
-        uint pglNativeTokenReserves;
-
-        /// @dev reserve0 * reserve1
-        uint kLast;
-
-        /// @dev APR (18 decimals, 1e18 means 100%)
-        uint apr;
     }
 
     struct MarketGenesisPoolSnapshot {
@@ -357,6 +287,7 @@ contract Lens is ExponentialNoError {
      * @return nativeTokenPrice Price of the native token (18 decimals)
      */
     function getPrices() external view returns (uint protocolTokenPrice, uint nativeTokenPrice) {
+        PriceOracleV2 priceOracleV2 = comptroller.oracle();
         nativeTokenPrice = priceOracleV2.getEtherPrice();
         protocolTokenPrice = priceOracleV2.getPrice(protocolAddress);
     }
@@ -488,7 +419,8 @@ contract Lens is ExponentialNoError {
             market.totalReserves(),
             market.getCash(),
             comptroller.mintGuardianPaused(marketAddress),
-            comptroller.borrowGuardianPaused(marketAddress)
+            comptroller.borrowGuardianPaused(marketAddress),
+            market.accrualBlockTimestamp()
         );
 
         return metadata;
@@ -595,7 +527,7 @@ contract Lens is ExponentialNoError {
 
     function _getMarketGenesisPoolSnapshot(GenesisPoolStakingContract genesisPoolStakingContract) internal view returns (MarketGenesisPoolSnapshot memory) {
         CToken cToken = CToken(genesisPoolStakingContract.genesisPoolCTokenAddress());
-        PriceOracle oracle = comptroller.oracle();
+        PriceOracleV2 oracle = comptroller.oracle();
 
         uint totalDepositedCTokenAmount = genesisPoolStakingContract.totalSupplies();
         uint cTokenTotalSupply = cToken.totalSupply();
@@ -606,7 +538,7 @@ contract Lens is ExponentialNoError {
 
         uint apr = _calculateAPR(
             esProtocolRewardSpeed,
-            priceOracleV2.getPrice(protocolAddress),
+            oracle.getPrice(protocolAddress),
             _cTokenBalanceToUnderlying(totalDepositedCTokenAmount, cToken),
             underlyingTokenPrice
         );
@@ -620,28 +552,6 @@ contract Lens is ExponentialNoError {
             underlyingTokenPrice,
             esProtocolRewardSpeed,
             apr
-        );
-    }
-
-    function _calculatePglAPR(
-        uint protocolTokenRewardSpeed,
-        uint protocolTokenReserves,
-        uint nativeTokenReserves,
-        uint protocolTokenPrice,
-        uint nativeTokenPrice,
-        uint pglTotalSupply,
-        uint totalDepositedPGLTokenAmount
-    ) internal pure returns (uint usdPerStakedPglValue) {
-        uint protocolTokenReservesValue = (protocolTokenReserves * protocolTokenPrice);
-        uint nativeTokenReserveValue = (nativeTokenReserves * nativeTokenPrice);
-
-        uint pglPrice = (protocolTokenReservesValue + nativeTokenReserveValue) / pglTotalSupply;
-
-        usdPerStakedPglValue = _calculateAPR(
-            protocolTokenRewardSpeed,
-            protocolTokenPrice,
-            totalDepositedPGLTokenAmount,
-            pglPrice
         );
     }
 

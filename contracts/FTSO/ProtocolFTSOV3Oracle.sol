@@ -9,7 +9,7 @@ import "../SafeMath.sol";
 import "./IFTSOV2.sol";
 import "./IExchangeableAsset.sol";
 
-contract ProtocolFTSOV2Oracle is OverridablePriceOracle {
+contract ProtocolFTSOV3Oracle is OverridablePriceOracle {
     using SafeMath for uint;
     
     struct TokenConfig {        
@@ -22,8 +22,8 @@ contract ProtocolFTSOV2Oracle is OverridablePriceOracle {
     /// @notice Flare Time Series Oracle V2
     IFTSOV2 public ftsoV2;    
 
-    /// @notice Underlying token configs by token symbol
-    mapping(string => TokenConfig) public tokenConfigs;
+    /// @notice Underlying token configs by address
+    mapping(address => TokenConfig) public tokenConfigs;
 
     /// @notice Emit when setting a new FTSO V2 address
     event FTSOV2OracleSet(address indexed oldFTSOV2, address indexed newFTSOV2);
@@ -39,9 +39,8 @@ contract ProtocolFTSOV2Oracle is OverridablePriceOracle {
     constructor(string memory cNativeSymbol_) OverridablePriceOracle(cNativeSymbol_) public { }
     
     function _getPrice(address tokenAddress) internal view returns (uint) {
-        EIP20Interface token = EIP20Interface(tokenAddress);
-        TokenConfig memory tokenConfig = getFeed(token.symbol());
-        uint _price = getFTSOPrice(getFeed(token.symbol()));
+        TokenConfig memory tokenConfig = getFeed(tokenAddress);
+        uint _price = getFTSOPrice(tokenConfig);
 
         if(tokenConfig.exchangeAsset != address(0)){
             uint decimals = IExchangeableAsset(tokenConfig.exchangeAsset).decimals();
@@ -54,7 +53,7 @@ contract ProtocolFTSOV2Oracle is OverridablePriceOracle {
     }
 
     function _getEtherPrice() internal view returns (uint) {
-        return getFTSOPrice(tokenConfigs[cNativeSymbol]);
+        return getFTSOPrice(tokenConfigs[address(0)]);
     }
 
     /**
@@ -79,7 +78,7 @@ contract ProtocolFTSOV2Oracle is OverridablePriceOracle {
             require(IExchangeableAsset(config.exchangeAsset).decimals() == 18, "invalid exchangeable token");
         }
     
-        tokenConfigs[token.symbol()] = config;     
+        tokenConfigs[address(token)] = config;     
 
         emit TokenConfigAdded(            
             config.asset,
@@ -96,9 +95,10 @@ contract ProtocolFTSOV2Oracle is OverridablePriceOracle {
         if (config.maxStalePeriod == 0)
             revert("max stale period cannot be 0");
 
+        require(config.asset == address(0), "invalid asset for Native token");
         require(config.exchangeAsset == address(0), "invalid exchangeAsset for Native token");
 
-        tokenConfigs[cNativeSymbol] = config;        
+        tokenConfigs[address(0)] = config;        
 
         emit TokenConfigAdded(            
             config.asset,
@@ -122,8 +122,8 @@ contract ProtocolFTSOV2Oracle is OverridablePriceOracle {
         ftsoV2 = ftsoV2_;
     }
 
-    function getFeed(string memory tokenSymbol) internal view returns (TokenConfig memory config){         
-        TokenConfig memory tokenConfig = tokenConfigs[tokenSymbol];
+    function getFeed(address token) internal view returns (TokenConfig memory config){         
+        TokenConfig memory tokenConfig = tokenConfigs[token];
         
         require(tokenConfig.maxStalePeriod > 0, "asset config doesn't exist");
 
